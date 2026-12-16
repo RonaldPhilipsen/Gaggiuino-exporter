@@ -4,12 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -150,16 +151,19 @@ func (c *wsClient) run(ctx context.Context) {
 // upgrade (e.g. non-101 response), signals the caller to keep polling REST instead.
 func (c *wsClient) runOnce(ctx context.Context, target string) error {
 	Logger.Debug("dialing websocket", "target", target)
-	dialer := websocket.Dialer{HandshakeTimeout: wsHandshakeTimeout}
-	conn, resp, err := dialer.DialContext(ctx, target, nil)
+	conn, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{
+		// Dial applies this timeout to the handshake only, not to the connection.
+		HTTPClient: &http.Client{Timeout: wsHandshakeTimeout},
+	})
 	if err != nil {
 		if resp != nil {
-			Logger.Debug("websocket dial got non-101 response", "target", target, "status", resp.Status)
-			resp.Body.Close()
+			Logger.Debug("websocket dial got an invalid handshake response", "target", target, "status", resp.Status)
 		}
 		return fmt.Errorf("dial/upgrade failed: %w", err)
 	}
-	defer conn.Close()
+	defer conn.CloseNow()
+	// The default limit of 32 KiB closes the connection on a larger message.
+	conn.SetReadLimit(-1)
 
 	Logger.Debug("websocket connection established", "target", target)
 	c.setConnected(true)
@@ -169,11 +173,11 @@ func (c *wsClient) runOnce(ctx context.Context, target string) error {
 			return nil
 		}
 
-		msgType, data, err := conn.ReadMessage()
+		msgType, data, err := conn.Read(ctx)
 		if err != nil {
 			return err
 		}
-		if msgType != websocket.BinaryMessage {
+		if msgType != websocket.MessageBinary {
 			Logger.Debug("ignoring non-binary websocket message", "type", msgType)
 			continue
 		}
