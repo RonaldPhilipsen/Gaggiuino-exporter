@@ -3,7 +3,9 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"runtime"
@@ -12,143 +14,128 @@ import (
 
 	"github.com/RonaldPhilipsen/gaggiuino-exporter/build"
 	gaggiuino "github.com/RonaldPhilipsen/gaggiuino-exporter/gagguino"
-	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
+	"github.com/spf13/pflag"
 )
 
-type ExporterOptions struct {
-	OTLP gaggiuino.OTLPOptions
+const (
+	appName        = "gaggiuino_exporter"
+	appDescription = "Prometheus exporter for Gaggiuino espresso machine."
+	defaultBaseURL = "http://gaggiuino.local"
+)
+
+type config struct {
+	help           bool
+	mode           string
+	bindAddress    string
+	basicAuthUsers map[string]string
+	debug          bool
+	otlp           gaggiuino.OTLPOptions
 }
 
-const defaultBaseURL = "http://gaggiuino.local"
+func newFlagSet(cfg *config) *pflag.FlagSet {
+	flags := pflag.NewFlagSet(appName, pflag.ContinueOnError)
+	flags.BoolVarP(&cfg.help, "help", "h", false, "help for "+appName)
+	flags.StringVarP(&cfg.mode, "mode", "m", "http", "Expose method - either 'state' or 'http'")
+	flags.StringVarP(&cfg.bindAddress, "bind-address", "b", "0.0.0.0:9995", "Address to bind to")
+	flags.StringToStringVar(&cfg.basicAuthUsers, "basic-auth-users", map[string]string{}, "Basic Auth users and their passwords as bcrypt hashes")
+	flags.BoolVar(&cfg.debug, "debug", false, "Enable verbose debug logging (websocket messages, polling, decoded fields)")
 
-var rootCmd = &cobra.Command{
-	Use:   "gaggiuino_exporter",
-	Short: "Prometheus exporter for Gaggiuino espresso machine",
-	Long:  `Prometheus exporter for Gaggiuino espresso machine.`,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		printHeader()
+	flags.BoolVar(&cfg.otlp.Enabled, "otlp-enabled", false, "Enable OpenTelemetry OTLP metrics export")
+	flags.StringVar(&cfg.otlp.Endpoint, "otlp-endpoint", "http://localhost:8429/opentelemetry/v1/metrics", "OTLP HTTP endpoint")
+	flags.DurationVar(&cfg.otlp.Interval, "otlp-interval", 15*time.Second, "Interval for OTLP metric export")
+	flags.DurationVar(&cfg.otlp.Timeout, "otlp-timeout", 10*time.Second, "Timeout for OTLP export requests")
+	flags.StringToStringVar(&cfg.otlp.Headers, "otlp-headers", map[string]string{}, "Headers for OTLP export requests")
+	flags.StringVar(&cfg.otlp.Mode, "otlp-mode", gaggiuino.OTLPModeImmediate, "OTLP export mode: 'interval' polls on a ticker, 'immediate' streams metrics as new data arrives")
+	return flags
+}
 
-		gaggiuino.SetDebug(viper.GetBool("debug"))
+// parseConfig resolves every option from its flag, then from its environment
+// variable (--bind-address reads BIND_ADDRESS), then from its default. An
+// empty environment variable counts as unset.
+func parseConfig(args []string, getenv func(string) string) (config, *pflag.FlagSet, error) {
+	var cfg config
+	flags := newFlagSet(&cfg)
+	if err := flags.Parse(args); err != nil {
+		return cfg, flags, err
+	}
 
-		baseURL, err := getBaseURL()
+	var errs []error
+	flags.VisitAll(func(f *pflag.Flag) {
+		if f.Changed || f.Name == "help" {
+			return
+		}
+		name := strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
+		raw := getenv(name)
+		if raw == "" {
+			return
+		}
+
+		var err error
+		switch f.Name {
+		case "basic-auth-users":
+			cfg.basicAuthUsers, err = parseStringMap(raw)
+		case "otlp-headers":
+			cfg.otlp.Headers = parseOTLPHeadersOrWarn(raw)
+		default:
+			err = f.Value.Set(raw)
+		}
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("invalid environment variable %s: %w", name, err))
 		}
-		gaggiuino.Logger.Debug("resolved config",
-			"mode", viper.GetString("mode"),
-			"bind-address", viper.GetString("bind-address"),
-			"basic-auth-users", len(viper.GetStringMapString("basic-auth-users")),
-		)
-		ctx := context.Background()
-
-		if viper.GetString("mode") == "state" {
-			lastShotID, err := gaggiuino.GetLastShotWithContext(ctx, baseURL)
-			if err != nil {
-				return fmt.Errorf("get last shot ID: %w", err)
-			}
-			state, err := gaggiuino.GetStateWithContext(ctx, baseURL)
-			if err != nil {
-				return fmt.Errorf("get state: %w", err)
-			}
-			stateJSON, err := json.Marshal(state)
-			if err != nil {
-				return fmt.Errorf("marshal state: %w", err)
-			}
-			gaggiuino.Logger.Info("current state", "state", string(stateJSON), "lastShotID", lastShotID)
-			return nil
-		}
-		// TODO: Log all shots to Postgres
-		exporterOptions := ExporterOptions{
-			OTLP: gaggiuino.OTLPOptions{
-				Enabled:  viper.GetBool("otlp-enabled"),
-				Endpoint: viper.GetString("otlp-endpoint"),
-				Interval: viper.GetDuration("otlp-interval"),
-				Timeout:  viper.GetDuration("otlp-timeout"),
-				Headers:  getOTLPHeaders(),
-				Mode:     viper.GetString("otlp-mode"),
-			},
-		}
-
-		e := gaggiuino.NewExporter(
-			baseURL,
-			viper.GetStringMapString("basic-auth-users"),
-			exporterOptions.OTLP,
-		)
-		e.RunServer(viper.GetString("bind-address"))
-		return nil
-	},
+	})
+	return cfg, flags, errors.Join(errs...)
 }
 
-func init() {
-	cobra.OnInitialize(initConfig)
-	flags := rootCmd.PersistentFlags()
-	flags.StringP("mode", "m", "http", "Expose method - either 'state' or 'http'")
-	flags.StringP("bind-address", "b", "0.0.0.0:9995", "Address to bind to")
-	flags.StringToString("basic-auth-users", map[string]string{}, "Basic Auth users and their passwords as bcrypt hashes")
-	flags.Bool("debug", false, "Enable verbose debug logging (websocket messages, polling, decoded fields)")
+func run(cfg config) error {
+	printHeader()
 
-	flags.Bool("otlp-enabled", false, "Enable OpenTelemetry OTLP metrics export")
-	flags.String("otlp-endpoint", "http://localhost:8429/opentelemetry/v1/metrics", "OTLP HTTP endpoint")
-	flags.Duration("otlp-interval", 15*time.Second, "Interval for OTLP metric export")
-	flags.Duration("otlp-timeout", 10*time.Second, "Timeout for OTLP export requests")
-	flags.StringToString("otlp-headers", map[string]string{}, "Headers for OTLP export requests")
-	flags.String("otlp-mode", gaggiuino.OTLPModeImmediate, "OTLP export mode: 'interval' polls on a ticker, 'immediate' streams metrics as new data arrives")
+	gaggiuino.SetDebug(cfg.debug)
 
-	err := viper.BindPFlags(flags)
+	baseURL, err := getBaseURL()
 	if err != nil {
-		gaggiuino.Logger.Error("error binding flags", "error", err)
-		os.Exit(1)
+		return err
+	}
+	gaggiuino.Logger.Debug("resolved config",
+		"mode", cfg.mode,
+		"bind-address", cfg.bindAddress,
+		"basic-auth-users", len(cfg.basicAuthUsers),
+	)
+	ctx := context.Background()
+
+	if cfg.mode == "state" {
+		lastShotID, err := gaggiuino.GetLastShotWithContext(ctx, baseURL)
+		if err != nil {
+			return fmt.Errorf("get last shot ID: %w", err)
+		}
+		state, err := gaggiuino.GetStateWithContext(ctx, baseURL)
+		if err != nil {
+			return fmt.Errorf("get state: %w", err)
+		}
+		stateJSON, err := json.Marshal(state)
+		if err != nil {
+			return fmt.Errorf("marshal state: %w", err)
+		}
+		gaggiuino.Logger.Info("current state", "state", string(stateJSON), "lastShotID", lastShotID)
+		return nil
 	}
 
-	bindEnvOrDie("mode", "MODE")
-	bindEnvOrDie("bind-address", "BIND_ADDRESS")
-	bindEnvOrDie("debug", "DEBUG")
-	bindEnvOrDie("otlp-enabled", "OTLP_ENABLED")
-	bindEnvOrDie("otlp-endpoint", "OTLP_ENDPOINT")
-	bindEnvOrDie("otlp-interval", "OTLP_INTERVAL")
-	bindEnvOrDie("otlp-timeout", "OTLP_TIMEOUT")
-	bindEnvOrDie("otlp-headers", "OTLP_HEADERS")
-	bindEnvOrDie("otlp-mode", "OTLP_MODE")
+	// TODO: Log all shots to Postgres
+	e := gaggiuino.NewExporter(baseURL, cfg.basicAuthUsers, cfg.otlp)
+	e.RunServer(cfg.bindAddress)
+	return nil
 }
 
-// initConfig reads in  ENV variables if set.
-func initConfig() {
-	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_", ".", "_"))
-	viper.AutomaticEnv() // read in environment variables that match
-}
-
-func bindEnvOrDie(key string, env ...string) {
-	args := append([]string{key}, env...)
-	if err := viper.BindEnv(args...); err != nil {
-		gaggiuino.Logger.Error("error binding env", "key", key, "error", err)
-		os.Exit(1)
-	}
-}
-
-func getOTLPHeaders() map[string]string {
-	headers := viper.GetStringMapString("otlp-headers")
-	if len(headers) > 0 {
-		gaggiuino.Logger.Debug("otlp headers from structured config", "count", len(headers))
-		return headers
-	}
-
-	raw := strings.TrimSpace(viper.GetString("otlp-headers"))
-	if raw == "" {
-		return map[string]string{}
-	}
-
-	headers, err := parseOTLPHeaders(raw)
+func parseOTLPHeadersOrWarn(raw string) map[string]string {
+	headers, err := parseStringMap(raw)
 	if err != nil {
 		gaggiuino.Logger.Warn("invalid otlp headers format", "error", err)
 		return map[string]string{}
 	}
-
-	gaggiuino.Logger.Debug("otlp headers parsed from string", "count", len(headers))
 	return headers
 }
 
-func parseOTLPHeaders(raw string) (map[string]string, error) {
+// parseStringMap parses a JSON object or comma-separated key=value pairs.
+func parseStringMap(raw string) (map[string]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return map[string]string{}, nil
@@ -163,16 +150,16 @@ func parseOTLPHeaders(raw string) (map[string]string, error) {
 	}
 
 	headers := map[string]string{}
-	for _, part := range strings.Split(trimmed, ",") {
+	for i, part := range strings.Split(trimmed, ",") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) != 2 {
-			return nil, fmt.Errorf("invalid header entry %q", part)
+			return nil, fmt.Errorf("entry %d is not a key=value pair", i+1)
 		}
 
 		key := strings.TrimSpace(kv[0])
 		value := strings.TrimSpace(kv[1])
 		if key == "" || value == "" {
-			return nil, fmt.Errorf("invalid header entry %q", part)
+			return nil, fmt.Errorf("entry %d is not a key=value pair", i+1)
 		}
 
 		headers[key] = value
@@ -207,6 +194,24 @@ func printHeader() {
 	)
 }
 
+func printUsage(w io.Writer, flags *pflag.FlagSet) {
+	fmt.Fprintf(w, "Usage:\n  %s [flags]\n\nFlags:\n%s", appName, flags.FlagUsages())
+}
+
 func Execute() {
-	cobra.CheckErr(rootCmd.Execute())
+	cfg, flags, err := parseConfig(os.Args[1:], os.Getenv)
+	if err != nil {
+		printUsage(os.Stderr, flags)
+		fmt.Fprintln(os.Stderr, "\nError:", err)
+		os.Exit(1)
+	}
+	if cfg.help {
+		fmt.Printf("%s\n\n", appDescription)
+		printUsage(os.Stdout, flags)
+		return
+	}
+	if err := run(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
 }
