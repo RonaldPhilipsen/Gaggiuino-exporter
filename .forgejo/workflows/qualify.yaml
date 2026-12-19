@@ -2,8 +2,13 @@
 # branches and the tags to GitHub, where GitHub Actions is off.
 name: Qualify
 
+# A pull request from `git push origin HEAD:refs/for/main` pushes no branch, so it
+# needs the pull_request event. A branch without a pull request no longer runs it.
 on:
   push:
+    branches:
+      - main
+  pull_request:
 
 jobs:
   build:

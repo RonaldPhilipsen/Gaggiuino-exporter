@@ -99,3 +99,12 @@ You can enable HTTP Basic authorization by setting the --basic-auth-users flag (
 ```bash
 gaggiuino_exporter --basic-auth-users='admin=$2b$12$hNf2lSsxfm0.i4a.1kVpSOVyBCfIB51VRjgBUyv6kdnyTlgWj81Ay'
 ```
+
+## Verify the image
+
+Every released image is signed with cosign, and has a signed SLSA provenance. The entries are in the public Sigstore log. To check an image, use `cosign.pub` from this repository:
+
+```bash
+cosign verify --key cosign.pub ghcr.io/ronaldphilipsen/gaggiuino-exporter:<tag>
+cosign verify-attestation --key cosign.pub --type slsaprovenance1 ghcr.io/ronaldphilipsen/gaggiuino-exporter:<tag>
+```

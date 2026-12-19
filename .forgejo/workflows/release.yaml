@@ -51,14 +51,55 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           tags: ghcr.io/ronaldphilipsen/gaggiuino-exporter:${{ needs.version.outputs.tag }}
+          # The build args are not secret, so mode=max is safe here.
+          provenance: mode=max,version=v1
+          sbom: true
           build-args: |
             VERSION=${{ needs.version.outputs.tag }}
             GIT_SHA=${{ github.sha }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      # Signatures and attestations go to the public Sigstore log (Rekor).
+      # Forgejo has no keyless signing, so a key does the signing.
+      - name: Sign the image and attest its provenance
+        env:
+          IMAGE: ghcr.io/ronaldphilipsen/gaggiuino-exporter
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+
+          # The image is single-platform, so the index holds one provenance
+          # and one SBOM. We attest those on the index digest, which is the
+          # digest that the tag points to. A multi-platform map is handled
+          # by taking linux/amd64.
+          docker buildx imagetools inspect "$ref" --format '{{ json .Provenance }}' \
+            | jq 'if has("SLSA") then .SLSA else .["linux/amd64"].SLSA end' > provenance.json
+          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' \
+            | jq 'if has("SPDX") then .SPDX else .["linux/amd64"].SPDX end' > sbom.json
+
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$ref"
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY \
+            --type slsaprovenance1 --predicate provenance.json "$ref"
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY \
+            --type spdxjson --predicate sbom.json "$ref"
+
+          # Verify now, so a broken signature fails the release.
+          cosign verify --key cosign.pub "$ref"
+          cosign verify-attestation --key cosign.pub --type slsaprovenance1 "$ref"
+          cosign verify-attestation --key cosign.pub --type spdxjson "$ref"
 
   release:
     if: ${{ needs.version.outputs.release == 'true' || needs.version.outputs.prerelease == 'true' }}
